@@ -33,6 +33,11 @@ class CalendlyProcessorTest extends UnitTestCase {
   private string $calendlyToken = 'test-token';
 
   /**
+   * The staff email map the worker sees, as YAML.
+   */
+  private string $staffMap = '';
+
+  /**
    * @covers ::processItem
    */
   public function testProcessItemSkipsWhenActivityDedupeExists(): void {
@@ -238,13 +243,14 @@ class CalendlyProcessorTest extends UnitTestCase {
    * Builds a worker using a test double for Civi interactions.
    */
   private function buildWorker(KeyValueStoreExpirableInterface $store, bool $throw_on_create): TestableCalendlyProcessor {
+    $staff_map = $this->staffMap;
     $module_config = $this->createMock(Config::class);
     $module_config->method('get')
-      ->willReturnCallback(static function (string $key) {
+      ->willReturnCallback(static function (string $key) use ($staff_map) {
         return match ($key) {
           'default_activity_type' => 'Meeting',
           'rules_yaml' => '',
-          'staff_email_map_yaml' => '',
+          'staff_email_map_yaml' => $staff_map,
           'prefer_config_map' => FALSE,
           default => NULL,
         };
@@ -279,6 +285,44 @@ class CalendlyProcessorTest extends UnitTestCase {
     $civicrm = $this->createMock(Civicrm::class);
 
     return new TestableCalendlyProcessor([], 'calendly_to_civicrm.queue', [], $logger_factory, $config_factory, $keyvalue_factory, $civicrm, $throw_on_create);
+  }
+
+  /**
+   * A host whose work address is not their contact's primary one.
+   *
+   * CiviCRM's lookup finds nobody for it, so every one of Lior's sessions was
+   * recorded with no host until 2026-12. The staff list knows the address.
+   *
+   * @covers ::processItem
+   */
+  public function testHostComesFromTheStaffListWhenTheLookupFindsNobody(): void {
+    $store = $this->createMock(KeyValueStoreExpirableInterface::class);
+    $store->method('setWithExpireIfNotExists')->willReturn(TRUE);
+    $this->staffMap = "Host@Example.org: 8871\nother@example.org: 5";
+    $worker = $this->buildWorker($store, FALSE);
+    $worker->contactFound = NULL;
+    $data = $this->buildData();
+    $data['event']['organizer_email'] = 'host@example.org';
+    $worker->processItem($data);
+    $this->assertSame(8871, $worker->lastParams['assignee_contact_id']);
+    $this->assertSame(8871, $worker->lastParams['source_contact_id']);
+  }
+
+  /**
+   * An unknown host leaves the booking recorded, with no host guessed.
+   *
+   * @covers ::processItem
+   */
+  public function testUnknownHostIsLeftEmpty(): void {
+    $store = $this->createMock(KeyValueStoreExpirableInterface::class);
+    $store->method('setWithExpireIfNotExists')->willReturn(TRUE);
+    $worker = $this->buildWorker($store, FALSE);
+    $worker->contactFound = NULL;
+    $data = $this->buildData();
+    $data['event']['organizer_email'] = 'stranger@example.org';
+    $worker->processItem($data);
+    $this->assertSame(1, $worker->createdActivities);
+    $this->assertNull($worker->lastParams['assignee_contact_id']);
   }
 
   /**
@@ -385,8 +429,15 @@ class TestableCalendlyProcessor extends CalendlyProcessor {
 
   protected function civicrmBoot() {}
 
+  /**
+   * Contact the primary-address lookup finds; NULL when it finds nobody.
+   *
+   * @var int|null
+   */
+  public ?int $contactFound = 101;
+
   protected function civiFindContactByEmail(string $email): ?int {
-    return 101;
+    return $this->contactFound;
   }
 
   protected function civiFindOrCreateContact(string $email, ?string $displayName): int {

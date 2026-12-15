@@ -198,6 +198,18 @@ class CalendlyProcessor extends QueueWorkerBase implements ContainerFactoryPlugi
       if (!$staffId) {
         $staffId = $this->civiFindContactByEmail($organizerEmail);
       }
+      // The lookup above only matches a contact's primary address. Staff whose
+      // MakeHaven address is a second one were never found, so their sessions
+      // were recorded with no host. The staff list covers them.
+      if (!$staffId) {
+        $staffId = ((int) (array_change_key_case($staffMap)[strtolower(trim($organizerEmail))] ?? 0)) ?: NULL;
+      }
+      if (!$staffId) {
+        $this->logger->warning('No CiviCRM contact for Calendly host @email, so "@title" is recorded without a host. Add the address to the staff email map at /admin/config/system/calendly-to-civicrm.', [
+          '@email' => $organizerEmail,
+          '@title' => $title,
+        ]);
+      }
     }
 
     // Other modules act on the booking too (door passes). They must not be
